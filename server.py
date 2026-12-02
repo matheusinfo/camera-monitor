@@ -573,21 +573,40 @@ def _detectar_codec(src):
 
 def _gravar_clipe(nome):
     os.makedirs(VIDEOS_DIR, exist_ok=True)
+    raw = os.path.join(VIDEOS_DIR, f".raw_{nome}")
     tmp = os.path.join(VIDEOS_DIR, f".{nome}")
     final = os.path.join(VIDEOS_DIR, nome)
     src = _video_src()
     codec = _detectar_codec(src)
-    # hvc1 é necessário para Chrome/Safari/Edge tocarem MP4 H.265 nativamente
+    # Captura com -c:v copy (quase 0% CPU); se o stream for H.265, converte em
+    # seguida para H.264 (yuv420p) com prioridade mínima (nice 19, 1 thread,
+    # ~2 s na Echo) para tocar em qualquer navegador (Chrome no Linux, Firefox, etc.).
+    converter = codec != "h264"
+    dur_captura = VIDEO_CLIP_S + 2 if converter else VIDEO_CLIP_S
     tag = ["-tag:v", "hvc1"] if codec == "hevc" else []
+    alvo_captura = raw if converter else tmp
     cmd = [FFMPEG_EXE, "-hide_banner", "-loglevel", "error",
            "-rtsp_transport", "tcp", "-i", src,
-           "-t", str(VIDEO_CLIP_S), "-an", "-c:v", "copy", *tag,
-           "-movflags", "+faststart", "-f", "mp4", "-y", tmp]
+           "-t", str(dur_captura), "-an", "-c:v", "copy", *tag,
+           "-movflags", "+faststart", "-f", "mp4", "-y", alvo_captura]
     ok = False
     try:
         r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                           timeout=VIDEO_CLIP_S + 25)
-        if r.returncode == 0 and os.path.isfile(tmp) and os.path.getsize(tmp) > 1024:
+                           timeout=dur_captura + 25)
+        if r.returncode == 0 and os.path.isfile(alvo_captura) and os.path.getsize(alvo_captura) > 1024:
+            if converter:
+                low_prio = (lambda: os.setpriority(os.PRIO_PROCESS, 0, 19)) if hasattr(os, "setpriority") else None
+                rc = subprocess.run(
+                    [FFMPEG_EXE, "-hide_banner", "-loglevel", "error",
+                     "-i", raw, "-t", str(VIDEO_CLIP_S), "-an",
+                     "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
+                     "-pix_fmt", "yuv420p", "-threads", "1",
+                     "-movflags", "+faststart", "-f", "mp4", "-y", tmp],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                    preexec_fn=low_prio, timeout=VIDEO_CLIP_S + 45)
+                if rc.returncode != 0 or not os.path.isfile(tmp) or os.path.getsize(tmp) <= 1024:
+                    # fallback: mantém o H.265 copiado para não perder a gravação
+                    os.replace(raw, tmp)
             sz = os.path.getsize(tmp)
             os.replace(tmp, final)
             ok = True
@@ -600,11 +619,12 @@ def _gravar_clipe(nome):
     except (OSError, subprocess.SubprocessError) as e:
         print(f"gravação falhou ({nome}): {e}", flush=True)
     finally:
-        if not ok and os.path.exists(tmp):
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
+        for p in (raw, tmp):
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
         with _gravando_lock:
             visitas_alvo = set(_gravacao_ativa["visitas"])
             _gravacao_ativa["nome"] = None
