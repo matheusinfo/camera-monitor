@@ -6,6 +6,7 @@ lê os frames, roda MobileNet-SSD, desenha as caixas, serve a página em
 http://localhost:8090 e dispara uma notificação desktop.
 """
 
+import datetime
 import hashlib
 import html
 import hmac
@@ -21,20 +22,22 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
 from collections import deque
 from email.header import Header
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import cv2
 import numpy as np
 
 import config
 import ptz
-from flask import Flask, Response, jsonify, request, send_from_directory
+from flask import Flask, Response, jsonify, redirect, request, send_from_directory
 
 # ---------------------------------------------------------------- config
 # O backend pode ser escolhido com VIDEO_BACKEND=auto|ffmpeg|vlc.
 FFMPEG_EXE = shutil.which("ffmpeg") or "ffmpeg"
+FFPROBE_EXE = shutil.which("ffprobe") or "ffprobe"
 FLATPAK_VLC = ([shutil.which("flatpak"), "run", "--command=cvlc",
                 "org.videolan.VLC"] if shutil.which("flatpak") else None)
 VLC_CANDIDATES = (
@@ -65,6 +68,21 @@ PUBLIC_URL = os.environ.get("PUBLIC_URL", "")  # tocar no push abre o ao vivo
 # aqui: o modo HD do painel. O docker-entrypoint.sh define; vazio = sem HD.
 HLS_URL = os.environ.get("HLS_URL", "")
 FOTOS_DIR = "fotos"            # snapshot anotado de cada notificação
+VIDEOS_DIR = os.path.join(FOTOS_DIR, "videos")  # clipes de 10s (mesmo volume)
+VIDEO_CLIP_S = int(os.environ.get("VIDEO_CLIP_S") or "10")  # 0 desliga gravação
+# Cloudflare R2 (API S3, só biblioteca padrão). Vazio = tudo fica local em fotos/.
+R2_ACCOUNT_ID = os.environ.get("R2_ACCOUNT_ID", "").strip()
+R2_BUCKET = os.environ.get("R2_BUCKET", "").strip()
+R2_ACCESS_KEY_ID = os.environ.get("R2_ACCESS_KEY_ID", "").strip()
+R2_SECRET_ACCESS_KEY = os.environ.get("R2_SECRET_ACCESS_KEY", "").strip()
+R2_ENABLED = bool(R2_ACCOUNT_ID and R2_BUCKET and R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY)
+R2_HOST = f"{R2_ACCOUNT_ID}.r2.cloudflarestorage.com" if R2_ACCOUNT_ID else ""
+R2_DELETE_LOCAL = os.environ.get("R2_DELETE_LOCAL", "1") != "0"
+R2_URL_EXPIRES_S = int(os.environ.get("R2_URL_EXPIRES_S") or "900")
+R2_CACHE_TTL_S = 300
+# Foto e clipe de alerta: AAAAMMDD_HHMMSS_categoria.{jpg,mp4} (save_events)
+FOTO_RE = re.compile(r"(\d{8})_(\d{6})_(pessoa|animal|veiculo)\.jpg")
+VIDEO_RE = re.compile(r"(\d{8})_(\d{6})_(pessoa|animal|veiculo)\.mp4")
 # Histórico do painel junto das fotos, no mesmo volume: sobrevive a reiniciar o
 # container ou o aparelho (antes era só memória e o painel voltava vazio).
 EVENTS_FILE = os.path.join(FOTOS_DIR, "eventos.jsonl")
@@ -238,7 +256,7 @@ def load_events():
     if eventos is None:
         return
     for ev in eventos:
-        ev_painel = {k: v for k, v in ev.items() if k not in ("dets", "quadro", "modelo")}
+        ev_painel = {k: v for k, v in ev.items() if k not in ("dets", "quadro", "modelo", "gravando")}
         # linhas de antes das visitas (2026-11-09): cada foto é uma visita
         ev_painel.setdefault("visita", (ev.get("photo") or "")[:-4] or ev.get("time"))
         painel_adiciona(ev_painel)
@@ -248,6 +266,371 @@ def load_events():
 
 
 load_events()
+
+
+# ------------------------------------------------------------ Cloudflare R2
+# Cliente S3 mínimo (AWS SigV4) só com stdlib: evita boto3 na Echo Show e mantém
+# o bucket privado (o navegador recebe URL assinada temporária após o Access).
+r2_lock = threading.Lock()
+r2_cache = {"fotos": {}, "videos": {}, "sync_ts": 0.0}
+r2_upload_queue = queue.Queue()
+_r2_inflight = set()
+
+
+def _r2_hmac(key, msg):
+    return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+
+def _r2_signing_key(datestamp, secret=None):
+    k = _r2_hmac(("AWS4" + (secret or R2_SECRET_ACCESS_KEY)).encode("utf-8"), datestamp)
+    k = _r2_hmac(k, "auto")
+    k = _r2_hmac(k, "s3")
+    return _r2_hmac(k, "aws4_request")
+
+
+def r2_request(method, key="", query=None, body=b"", content_type=None,
+               cache_control=None, timeout=30):
+    now = datetime.datetime.now(datetime.timezone.utc)
+    amzdate = now.strftime("%Y%m%dT%H%M%SZ")
+    datestamp = now.strftime("%Y%m%d")
+    payload_hash = hashlib.sha256(body).hexdigest()
+    path = f"/{R2_BUCKET}" + (f"/{quote(key, safe='/')}" if key else "")
+    qs = "&".join(f"{quote(k, safe='')}={quote(str(v), safe='')}"
+                  for k, v in sorted((query or {}).items()))
+    headers = {"host": R2_HOST, "x-amz-content-sha256": payload_hash,
+               "x-amz-date": amzdate}
+    if content_type:
+        headers["content-type"] = content_type
+    if cache_control:
+        headers["cache-control"] = cache_control
+    signed_h = ";".join(sorted(headers))
+    canon_h = "".join(f"{k}:{headers[k]}\n" for k in sorted(headers))
+    canon_req = f"{method}\n{path}\n{qs}\n{canon_h}\n{signed_h}\n{payload_hash}"
+    scope = f"{datestamp}/auto/s3/aws4_request"
+    sts = (f"AWS4-HMAC-SHA256\n{amzdate}\n{scope}\n"
+           f"{hashlib.sha256(canon_req.encode('utf-8')).hexdigest()}")
+    sig = hmac.new(_r2_signing_key(datestamp), sts.encode("utf-8"),
+                   hashlib.sha256).hexdigest()
+    req_headers = {
+        "X-Amz-Date": amzdate,
+        "X-Amz-Content-Sha256": payload_hash,
+        "Authorization": (f"AWS4-HMAC-SHA256 Credential={R2_ACCESS_KEY_ID}/{scope}, "
+                          f"SignedHeaders={signed_h}, Signature={sig}"),
+    }
+    if content_type:
+        req_headers["Content-Type"] = content_type
+    if cache_control:
+        req_headers["Cache-Control"] = cache_control
+    url = f"https://{R2_HOST}{path}" + (f"?{qs}" if qs else "")
+    req = urllib.request.Request(url, data=body if method in ("PUT", "POST") else None,
+                                 headers=req_headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.status, r.read()
+
+
+def r2_presign(key, expires=None, now=None, bucket=None, host=None,
+               access_key=None, secret_key=None):
+    """URL assinada (GET) para o navegador baixar foto/vídeo direto do R2."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    exp = int(expires or R2_URL_EXPIRES_S)
+    amzdate = now.strftime("%Y%m%dT%H%M%SZ")
+    datestamp = now.strftime("%Y%m%d")
+    scope = f"{datestamp}/auto/s3/aws4_request"
+    b = bucket or R2_BUCKET
+    h = host or R2_HOST
+    ak = access_key or R2_ACCESS_KEY_ID
+    path = f"/{b}/{quote(key, safe='/')}"
+    params = {
+        "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
+        "X-Amz-Credential": f"{ak}/{scope}",
+        "X-Amz-Date": amzdate,
+        "X-Amz-Expires": str(exp),
+        "X-Amz-SignedHeaders": "host",
+    }
+    qs = "&".join(f"{quote(k, safe='')}={quote(v, safe='')}"
+                  for k, v in sorted(params.items()))
+    canon_req = f"GET\n{path}\n{qs}\nhost:{h}\n\nhost\nUNSIGNED-PAYLOAD"
+    sts = (f"AWS4-HMAC-SHA256\n{amzdate}\n{scope}\n"
+           f"{hashlib.sha256(canon_req.encode('utf-8')).hexdigest()}")
+    sig = hmac.new(_r2_signing_key(datestamp, secret_key), sts.encode("utf-8"),
+                   hashlib.sha256).hexdigest()
+    return f"https://{h}{path}?{qs}&X-Amz-Signature={sig}"
+
+
+def _r2_parse_list(xml_bytes):
+    """Lê resposta ListObjectsV2 -> ([(key, size)], next_continuation_token)."""
+    root = ET.fromstring(xml_bytes)
+    ns = ""
+    if root.tag.startswith("{"):
+        ns = root.tag.split("}", 1)[0] + "}"
+    itens = []
+    for c in root.findall(f"{ns}Contents"):
+        k = c.findtext(f"{ns}Key")
+        s = c.findtext(f"{ns}Size") or "0"
+        if k:
+            itens.append((k, int(s)))
+    trunc = (root.findtext(f"{ns}IsTruncated") or "").lower() == "true"
+    nxt = root.findtext(f"{ns}NextContinuationToken") if trunc else None
+    return itens, nxt
+
+
+def r2_list(prefix):
+    """Lista objetos sob prefix (ex.: 'fotos/') -> {nome: tamanho_bytes}."""
+    out, token = {}, None
+    while True:
+        q = {"list-type": "2", "prefix": prefix}
+        if token:
+            q["continuation-token"] = token
+        _, body = r2_request("GET", "", query=q, timeout=30)
+        itens, token = _r2_parse_list(body)
+        for k, sz in itens:
+            if k.startswith(prefix):
+                nome = k[len(prefix):]
+                if nome and "/" not in nome:
+                    out[nome] = sz
+        if not token:
+            break
+    return out
+
+
+def r2_sync_cache(force=False):
+    if not R2_ENABLED:
+        return
+    agora = time.time()
+    with r2_lock:
+        if not force and r2_cache["sync_ts"] and agora - r2_cache["sync_ts"] < R2_CACHE_TTL_S:
+            return
+    try:
+        fotos = r2_list("fotos/")
+        videos = r2_list("videos/")
+    except OSError as e:
+        print(f"R2 list falhou: {e}", flush=True)
+        return
+    with r2_lock:
+        r2_cache["fotos"].update(fotos)
+        r2_cache["videos"].update(videos)
+        if force:
+            r2_cache["fotos"] = fotos
+            r2_cache["videos"] = videos
+        r2_cache["sync_ts"] = time.time()
+    _vincular_videos_painel()
+
+
+def _vincular_videos_painel():
+    """Garante que visitas recentes no painel mostrem o vídeo após reiniciar."""
+    vids = todos_videos()
+    if not vids:
+        return
+    with lock:
+        for e in state["events"]:
+            v = e.get("video") or f"{e.get('visita', '')}.mp4"
+            if v in vids and not e.get("gravando"):
+                e["video"] = v
+
+
+def r2_upload_file(pasta, nome, caminho):
+    """Envia arquivo local ao R2; com R2_DELETE_LOCAL remove o local após 200."""
+    if not R2_ENABLED or not os.path.isfile(caminho):
+        return False
+    ctype = "video/mp4" if pasta == "videos" else "image/jpeg"
+    with open(caminho, "rb") as f:
+        dados = f.read()
+    if not dados:
+        return False
+    r2_request("PUT", f"{pasta}/{nome}", body=dados, content_type=ctype,
+               cache_control="private, max-age=31536000, immutable", timeout=60)
+    with r2_lock:
+        r2_cache[pasta][nome] = len(dados)
+    if R2_DELETE_LOCAL:
+        try:
+            os.remove(caminho)
+        except OSError:
+            pass
+    return True
+
+
+def r2_enfileirar(pasta, nome, caminho):
+    if not R2_ENABLED:
+        return
+    chave = (pasta, nome)
+    with r2_lock:
+        if chave in _r2_inflight:
+            return
+        _r2_inflight.add(chave)
+    r2_upload_queue.put((pasta, nome, caminho))
+
+
+def _r2_varrer_locais():
+    """Enfileira fotos/vídeos locais pendentes (ex.: queda temporária de rede)."""
+    if not R2_ENABLED:
+        return
+    for pasta, diretorio, rx in (("fotos", FOTOS_DIR, FOTO_RE),
+                                 ("videos", VIDEOS_DIR, VIDEO_RE)):
+        if not os.path.isdir(diretorio):
+            continue
+        for nome in sorted(os.listdir(diretorio)):
+            if not rx.fullmatch(nome):
+                continue
+            caminho = os.path.join(diretorio, nome)
+            try:
+                sz = os.path.getsize(caminho)
+            except OSError:
+                continue
+            with r2_lock:
+                ja_no_r2 = r2_cache[pasta].get(nome) == sz
+            if ja_no_r2:
+                if R2_DELETE_LOCAL:
+                    try:
+                        os.remove(caminho)
+                    except OSError:
+                        pass
+                continue
+            r2_enfileirar(pasta, nome, caminho)
+
+
+def r2_sync_loop():
+    """Sincroniza o cache inicial do R2 e envia fotos/vídeos em segundo plano."""
+    r2_sync_cache(force=True)
+    _r2_varrer_locais()
+    ultimo_varrido = time.time()
+    while True:
+        try:
+            pasta, nome, caminho = r2_upload_queue.get(timeout=60)
+            try:
+                if os.path.isfile(caminho):
+                    r2_upload_file(pasta, nome, caminho)
+            except OSError as e:
+                print(f"R2 upload falhou ({pasta}/{nome}): {e}", flush=True)
+            finally:
+                with r2_lock:
+                    _r2_inflight.discard((pasta, nome))
+        except queue.Empty:
+            pass
+        if R2_DELETE_LOCAL and time.time() - ultimo_varrido >= 60:
+            ultimo_varrido = time.time()
+            _r2_varrer_locais()
+
+
+def todas_fotos():
+    """União de fotos locais (pendentes ou modo local) e fotos no R2."""
+    r2_sync_cache()
+    nomes = set()
+    if os.path.isdir(FOTOS_DIR):
+        for nome in os.listdir(FOTOS_DIR):
+            if FOTO_RE.fullmatch(nome):
+                nomes.add(nome)
+    if R2_ENABLED:
+        with r2_lock:
+            nomes.update(k for k in r2_cache["fotos"] if FOTO_RE.fullmatch(k))
+    return sorted(nomes)
+
+
+def todos_videos():
+    """Mapa {nome.mp4: tamanho_bytes} somando vídeos locais e do R2."""
+    r2_sync_cache()
+    vids = {}
+    if R2_ENABLED:
+        with r2_lock:
+            for k, sz in r2_cache["videos"].items():
+                if VIDEO_RE.fullmatch(k):
+                    vids[k] = sz
+    if os.path.isdir(VIDEOS_DIR):
+        for nome in os.listdir(VIDEOS_DIR):
+            if VIDEO_RE.fullmatch(nome):
+                try:
+                    vids[nome] = os.path.getsize(os.path.join(VIDEOS_DIR, nome))
+                except OSError:
+                    pass
+    return vids
+
+
+# ------------------------------------------------------------ gravação de clipes
+_gravando_lock = threading.Lock()
+_gravacao_ativa = {"nome": None, "visitas": set()}
+_stream_codec = [None]
+
+
+def _video_src():
+    return MEDIAMTX_URL if VIDEO_BACKEND == "mediamtx" else RTSP_URL
+
+
+def _detectar_codec(src):
+    if _stream_codec[0] is not None:
+        return _stream_codec[0]
+    try:
+        r = subprocess.run(
+            [FFPROBE_EXE, "-v", "error", "-rtsp_transport", "tcp",
+             "-select_streams", "v:0", "-show_entries", "stream=codec_name",
+             "-of", "default=nw=1:nk=1", src],
+            capture_output=True, text=True, timeout=10)
+        codec = r.stdout.strip().splitlines()[0].lower() if r.stdout.strip() else ""
+        if codec:
+            _stream_codec[0] = codec
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return _stream_codec[0] or "hevc"
+
+
+def _gravar_clipe(nome):
+    os.makedirs(VIDEOS_DIR, exist_ok=True)
+    tmp = os.path.join(VIDEOS_DIR, f".{nome}")
+    final = os.path.join(VIDEOS_DIR, nome)
+    src = _video_src()
+    codec = _detectar_codec(src)
+    # hvc1 é necessário para Chrome/Safari/Edge tocarem MP4 H.265 nativamente
+    tag = ["-tag:v", "hvc1"] if codec == "hevc" else []
+    cmd = [FFMPEG_EXE, "-hide_banner", "-loglevel", "error",
+           "-rtsp_transport", "tcp", "-i", src,
+           "-t", str(VIDEO_CLIP_S), "-an", "-c:v", "copy", *tag,
+           "-movflags", "+faststart", "-f", "mp4", "-y", tmp]
+    ok = False
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                           timeout=VIDEO_CLIP_S + 25)
+        if r.returncode == 0 and os.path.isfile(tmp) and os.path.getsize(tmp) > 1024:
+            sz = os.path.getsize(tmp)
+            os.replace(tmp, final)
+            ok = True
+            print(f"vídeo gravado: {nome} ({sz // 1024} KB)", flush=True)
+            if R2_ENABLED:
+                r2_enfileirar("videos", nome, final)
+        else:
+            err = r.stderr.decode(errors="replace").strip().splitlines()[-1:] if r.stderr else []
+            print(f"gravação falhou ({nome}): {' '.join(err) or r.returncode}", flush=True)
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"gravação falhou ({nome}): {e}", flush=True)
+    finally:
+        if not ok and os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        with _gravando_lock:
+            visitas_alvo = set(_gravacao_ativa["visitas"])
+            _gravacao_ativa["nome"] = None
+            _gravacao_ativa["visitas"] = set()
+        with lock:
+            for e in state["events"]:
+                if e.get("visita") in visitas_alvo or e.get("video") == nome:
+                    e.pop("gravando", None)
+                    if ok:
+                        e["video"] = nome
+                    elif e.get("video") == nome:
+                        e.pop("video", None)
+
+
+def iniciar_gravacao(nome, visita):
+    """Dispara a gravação de VIDEO_CLIP_S em segundo plano; reaproveita se já há uma ativa."""
+    if VIDEO_CLIP_S <= 0:
+        return None
+    with _gravando_lock:
+        if _gravacao_ativa["nome"] is not None:
+            _gravacao_ativa["visitas"].add(visita)
+            return _gravacao_ativa["nome"]
+        _gravacao_ativa["nome"] = nome
+        _gravacao_ativa["visitas"] = {visita}
+    threading.Thread(target=_gravar_clipe, args=(nome,), daemon=True).start()
+    return nome
 
 
 # Modo "em casa": as fotos continuam, o push no celular não. "horario" = em
@@ -837,16 +1220,25 @@ def save_events(fired, frame, ts, dets):
         ev["time"] = time.strftime("%d/%m %H:%M:%S", stamp)
         ev["photo"] = f"{time.strftime('%Y%m%d_%H%M%S', stamp)}_{ev.pop('cat')}.jpg"
         ev.setdefault("visita", ev["photo"][:-4])
-        with open(os.path.join(FOTOS_DIR, ev["photo"]), "wb") as f:
+        caminho = os.path.join(FOTOS_DIR, ev["photo"])
+        with open(caminho, "wb") as f:
             f.write(jpg)
+        if R2_ENABLED:
+            r2_enfileirar("fotos", ev["photo"], caminho)
         if nova:
             desktop_notify(ev["title"], ev["msg"])
             if push:
                 phone_notify(ev["title"], ev["msg"], jpg)
             else:
                 ev["silencioso"] = True       # em casa: foto sem push
+            if VIDEO_CLIP_S > 0:
+                v_nome = iniciar_gravacao(ev["photo"][:-4] + ".mp4", ev["visita"])
+                if v_nome:
+                    ev["video"] = v_nome
+                    ev["gravando"] = True
     with open(EVENTS_FILE, "a", encoding="utf-8") as f:
-        f.writelines(json.dumps(dict(ev, dets=dets, quadro=[W, H], modelo=DETECT_MODEL),
+        f.writelines(json.dumps(dict({k: v for k, v in ev.items() if k != "gravando"},
+                                     dets=dets, quadro=[W, H], modelo=DETECT_MODEL),
                                 ensure_ascii=False) + "\n" for ev in fired)
     with lock:
         for ev in fired:
@@ -1205,11 +1597,28 @@ def hd(arq):
 
 @app.route("/fotos/<path:name>")
 def foto(name):
+    local = os.path.join(FOTOS_DIR, name)
+    if "/" not in name and "\\" not in name and os.path.isfile(local):
+        return send_from_directory(FOTOS_DIR, name)
+    if R2_ENABLED and FOTO_RE.fullmatch(name):
+        resp = redirect(r2_presign(f"fotos/{name}"), code=302)
+        resp.headers["Cache-Control"] = "private, max-age=300"
+        return resp
     return send_from_directory(FOTOS_DIR, name)
 
 
-# Foto de alerta: AAAAMMDD_HHMMSS_categoria.jpg (save_events)
-FOTO_RE = re.compile(r"(\d{8})_(\d{6})_(pessoa|animal|veiculo)\.jpg")
+@app.route("/videos/<name>")
+def video(name):
+    if not VIDEO_RE.fullmatch(name):
+        return "vídeo inválido", 400
+    local = os.path.join(VIDEOS_DIR, name)
+    if os.path.isfile(local):
+        return send_from_directory(VIDEOS_DIR, name, mimetype="video/mp4", conditional=True)
+    if R2_ENABLED:
+        resp = redirect(r2_presign(f"videos/{name}"), code=302)
+        resp.headers["Cache-Control"] = "private, max-age=300"
+        return resp
+    return "vídeo não encontrado", 404
 
 
 ROTULOS_JSON = os.path.join(FOTOS_DIR, "rotulos.json")  # foto -> "real" | "falso"
@@ -1224,17 +1633,22 @@ def ler_rotulos(arquivo=None):
         return {}
 
 
-def historico():
+def historico(fotos_nomes=None, videos_map=None):
     """Todas as fotos de alerta, com a visita de cada uma: visitas da mais nova
     para a mais antiga, e as fotos de cada visita em ordem de hora. A fonte é a
-    pasta, não o eventos.jsonl: ele não tem as fotos antigas, nem a visita das
-    de antes de 2026-11-09. Essas juntam pela hora, com a regra de hoje: mesma
-    categoria, sem buraco maior que VISITA_FIM_S."""
-    visita_de = {ev["photo"]: ev["visita"] for ev in ler_eventos() or []
+    lista de arquivos (local + R2), não o eventos.jsonl: ele não tem as fotos
+    antigas, nem a visita das de antes de 2026-11-09. Essas juntam pela hora,
+    com a regra de hoje: mesma categoria, sem buraco maior que VISITA_FIM_S."""
+    eventos = ler_eventos() or []
+    visita_de = {ev["photo"]: ev["visita"] for ev in eventos
                  if ev.get("visita") and ev.get("photo")}
+    video_de = {ev["visita"]: ev["video"] for ev in eventos
+                if ev.get("visita") and ev.get("video")}
     rotulos = ler_rotulos()
+    vids = todos_videos() if videos_map is None else videos_map
+    nomes = todas_fotos() if fotos_nomes is None else sorted(fotos_nomes)
     itens, ultima, inicio = [], {}, {}
-    for nome in sorted(os.listdir(FOTOS_DIR)):
+    for nome in nomes:
         m = FOTO_RE.fullmatch(nome)
         if not m:
             continue
@@ -1246,14 +1660,37 @@ def historico():
             v = ant[1] if ant and t - ant[0] <= VISITA_FIM_S else nome[:-4]
             ultima[cat] = (t, v)
         inicio.setdefault(v, nome)
+        vid = video_de.get(v)
+        if vid not in vids:
+            cand = f"{v}.mp4"
+            vid = cand if cand in vids else (f"{nome[:-4]}.mp4" if f"{nome[:-4]}.mp4" in vids else None)
         itens.append({"photo": nome, "dia": f"{d[:4]}-{d[4:6]}-{d[6:]}",
                       "hora": f"{h[:2]}:{h[2:4]}:{h[4:]}", "cat": cat,
-                      "visita": v, "rotulo": rotulos.get(nome)})
+                      "visita": v, "rotulo": rotulos.get(nome), "video": vid})
     itens.sort(key=lambda i: inicio[i["visita"]], reverse=True)  # estável
     return itens
 
 
+def videos_lista(fotos_nomes=None, videos_map=None):
+    """Clipes de vídeo gravados (local + R2), do mais novo ao mais antigo."""
+    vids = todos_videos() if videos_map is None else videos_map
+    fotos = set(todas_fotos() if fotos_nomes is None else fotos_nomes)
+    itens = []
+    for nome in sorted(vids, reverse=True):
+        m = VIDEO_RE.fullmatch(nome)
+        if not m:
+            continue
+        d, h, cat = m.groups()
+        base = nome[:-4]
+        foto_par = f"{base}.jpg" if f"{base}.jpg" in fotos else None
+        itens.append({"video": nome, "dia": f"{d[:4]}-{d[4:6]}-{d[6:]}",
+                      "hora": f"{h[:2]}:{h[2:4]}:{h[4:]}", "cat": cat,
+                      "visita": base, "photo": foto_par, "tamanho": vids[nome]})
+    return itens
+
+
 @app.route("/historico")
+@app.route("/videos")
 def historico_page():
     return HISTORICO
 
@@ -1261,6 +1698,11 @@ def historico_page():
 @app.route("/historico.json")
 def historico_json():
     return jsonify(historico())
+
+
+@app.route("/videos.json")
+def videos_json():
+    return jsonify(videos_lista())
 
 
 @app.route("/rotulos", methods=["POST"])
@@ -1308,13 +1750,14 @@ def status():
                        det_ts=detect_slot["dets_ts"],
                        quadro=tamanho(frame) if frame is not None else None,
                        events=list(state["events"]),
-                       push=push_ligado(), hd=bool(HLS_URL))
+                       push=push_ligado(), hd=bool(HLS_URL),
+                       r2=R2_ENABLED, gravando=_gravacao_ativa["nome"] is not None)
 
 
 @app.route("/test")
 def test():
     """Simula uma notificação (testa bipe/PiP/toast sem a câmera)."""
-    fotos = sorted(f for f in os.listdir(FOTOS_DIR) if f.endswith(".jpg"))
+    fotos = todas_fotos()
     ev = {"time": time.strftime("%H:%M:%S"), "title": "Teste!",
           "msg": "Notificação simulada.", "photo": fotos[-1] if fotos else None}
     desktop_notify("Teste", ev["msg"])
@@ -1322,8 +1765,15 @@ def test():
         jpg = state["jpeg"]
         state["events"].appendleft(ev)
     if jpg is None and ev["photo"]:
-        with open(os.path.join(FOTOS_DIR, ev["photo"]), "rb") as f:
-            jpg = f.read()
+        local = os.path.join(FOTOS_DIR, ev["photo"])
+        if os.path.isfile(local):
+            with open(local, "rb") as f:
+                jpg = f.read()
+        elif R2_ENABLED:
+            try:
+                _, jpg = r2_request("GET", f"fotos/{ev['photo']}", timeout=15)
+            except OSError:
+                jpg = None
     phone_notify("Teste", ev["msg"], jpg)
     return "ok, notificação simulada"
 
@@ -1498,10 +1948,24 @@ PAGE = """<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
   #st.on{background:#14532d}
   #snd,#pip,#au,#aual{background:#374151;color:#e5e7eb;border:0;border-radius:6px;padding:6px 12px;cursor:pointer}
   #snd{margin-left:auto}
-  #hist{background:#374151;color:#e5e7eb;border-radius:6px;padding:6px 12px;text-decoration:none}
+  #hist,#vids{background:#374151;color:#e5e7eb;border-radius:6px;padding:6px 12px;text-decoration:none}
   .todas{display:block;margin-top:10px;color:#93c5fd;text-decoration:none}
+  .links-rodape{display:flex;gap:14px;flex-wrap:wrap;margin-top:10px}
+  .links-rodape .todas{margin-top:0}
   #snd.on,#au.on,#aual.on{background:#1d4ed8}
   .mais{color:#93c5fd;text-decoration:none;margin-left:4px}
+  .ver-vid{background:#1d4ed8;color:#e5e7eb;border:0;border-radius:6px;padding:2px 8px;
+           margin-left:6px;font-size:12px;cursor:pointer;vertical-align:middle}
+  .rec{display:inline-block;margin-left:6px;padding:1px 7px;border-radius:99px;
+       font-size:11px;background:#7f1d1d;color:#fecaca}
+  #vmodal{position:fixed;inset:0;background:rgba(0,0,0,.92);display:flex;flex-direction:column;
+          align-items:center;justify-content:center;gap:10px;z-index:10;padding:12px}
+  #vmodal[hidden]{display:none}
+  #vmodal video{max-width:96vw;max-height:78vh;border-radius:6px;background:#000}
+  #vmodal .nav{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:center}
+  #vmodal button{background:#374151;color:#e5e7eb;border:0;border-radius:6px;padding:7px 14px;cursor:pointer}
+  #vmodal a{color:#93c5fd;text-decoration:none}
+  #verro{color:#fbbf24;font-size:13px;text-align:center}
   main{display:grid;grid-template-columns:2fr 1fr;gap:16px;padding:16px;max-width:1300px;margin:auto}
   @media(max-width:900px){main{grid-template-columns:1fr}}
   img{width:100%;border-radius:8px;background:#000;min-height:240px}
@@ -1554,6 +2018,7 @@ PAGE = """<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
   <span id="horario" hidden>das <input type="time" id="ini"> às <input type="time" id="fim"></span>
   <span id="push" hidden></span></span>
 <a id="hist" href="/historico" target="_blank" title="todas as fotos, por dia">🗂 Histórico</a>
+<a id="vids" href="/videos" target="_blank" title="gravações de 10s dos alertas">🎬 Vídeos</a>
 <button id="pip" title="Painel flutuante por cima de tudo, com todos os controles">🗗 PiP</button></header>
 <main>
   <!-- #painel é movido inteiro para a janela de PiP: os controles vão junto, com
@@ -1578,12 +2043,20 @@ PAGE = """<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
   <div class="lista">
     <section><h2>Notificações</h2>
       <ul id="log"><li class="empty">nenhuma ainda</li></ul>
-      <a class="todas" href="/historico" target="_blank">ver todas as fotos →</a></section>
+      <div class="links-rodape">
+        <a class="todas" href="/historico" target="_blank">ver todas as fotos →</a>
+        <a class="todas" href="/videos" target="_blank">ver vídeos →</a>
+      </div></section>
   </div>
 </main>
 <p id="aviso" hidden>painel aberto na janela flutuante</p>
+<div id="vmodal" hidden>
+  <video id="vplay" controls playsinline></video>
+  <div id="verro" hidden>Este navegador não conseguiu decodificar H.265. Tente Chrome, Edge ou Safari, ou baixe o vídeo.</div>
+  <div class="nav"><span id="vtit"></span><a id="vdl" target="_blank" download>baixar</a><button id="vfechar" title="fechar (Esc)">✕</button></div>
+</div>
 <script>
-let ctx=null, lastEv=null;
+let ctx=null, lastEv=null, lastLogHtml='';
 // guardados uma vez: quando o painel vai para o PiP, document.getElementById
 // daqui deixa de achá-los (eles passam a viver no documento da outra janela)
 const painel=document.getElementById('painel'), elSt=document.getElementById('st'),
@@ -1619,11 +2092,25 @@ async function tick(){
     if(s.det_ts && (!hdHist.length || hdHist[hdHist.length-1].ts !== s.det_ts)){
       hdHist.push({ts:s.det_ts, dets:s.detections}); if(hdHist.length>80) hdHist.shift(); }
     if(hdb.hidden && s.hd){ hdb.hidden=false; if(localStorage.getItem('hd')==='1' && hevcOk) hdLiga(true); }
-    elLog.innerHTML = s.events.length
-      ? s.events.map(e=>`<li><time>${e.time}</time>${e.silencioso?'<span title="em casa: sem push">🏠</span> ':''}${e.title} — ${e.msg}${e.fotos>1?`<a class="mais" href="/historico?visita=${encodeURIComponent(e.visita)}" target="_blank">+${e.fotos-1} foto${e.fotos>2?'s':''}</a>`:''}${e.photo?`<a href="/fotos/${e.photo}" target="_blank"><img class="thumb" src="/fotos/${e.photo}" loading="lazy"></a>`:''}</li>`).join('')
+    const logHtml = s.events.length
+      ? s.events.map(e=>`<li><time>${e.time}</time>${e.silencioso?'<span title="em casa: sem push">🏠</span> ':''}${e.title} — ${e.msg}${e.fotos>1?`<a class="mais" href="/historico?visita=${encodeURIComponent(e.visita)}" target="_blank">+${e.fotos-1} foto${e.fotos>2?'s':''}</a>`:''}${e.gravando?'<span class="rec">⏺ gravando…</span>':(e.video?`<button class="ver-vid" data-v="${e.video}" data-t="${e.time} · ${e.title}">▶ Vídeo</button>`:'')}${e.photo?`<a href="/fotos/${e.photo}" target="_blank"><img class="thumb" src="/fotos/${e.photo}" loading="lazy"></a>`:''}</li>`).join('')
       : '<li class="empty">nenhuma ainda</li>';
+    if(logHtml !== lastLogHtml){ elLog.innerHTML = logHtml; lastLogHtml = logHtml; }
   }catch(e){}
 }
+const vmodal=document.getElementById('vmodal'), vplay=document.getElementById('vplay'),
+      vtit=document.getElementById('vtit'), vdl=document.getElementById('vdl'), verro=document.getElementById('verro');
+function abreVideo(nome, tit){
+  verro.hidden=true; vtit.textContent=tit||nome;
+  const u='/videos/'+encodeURIComponent(nome);
+  vdl.href=u; vdl.download=nome; vplay.src=u; vmodal.hidden=false; vplay.play().catch(()=>{});
+}
+function fechaVideo(){ vplay.pause(); vplay.removeAttribute('src'); vplay.load(); vmodal.hidden=true; }
+vplay.onerror=()=>{ if(vplay.getAttribute('src')) verro.hidden=false; };
+document.getElementById('vfechar').onclick=fechaVideo;
+vmodal.onclick=e=>{ if(e.target===vmodal) fechaVideo(); };
+document.addEventListener('keydown',e=>{ if(e.key==='Escape'&&!vmodal.hidden) fechaVideo(); });
+elLog.onclick=e=>{ const b=e.target.closest('.ver-vid'); if(b) abreVideo(b.dataset.v, b.dataset.t); };
 // áudio da câmera: /audio manda PCM16 16 kHz; tocamos com Web Audio (fila de ~150 ms)
 const au=document.getElementById('au'); let actx=null, auAbort=null;
 function setAu(on){ au.className=on?'on':''; au.textContent=on?'🔊':'🔇';
@@ -1816,7 +2303,10 @@ HISTORICO = """<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
   body{margin:0;font:14px system-ui,sans-serif;background:#111827;color:#e5e7eb}
   header{padding:14px 20px;background:#1f2937;display:flex;flex-wrap:wrap;gap:10px;align-items:center;
          position:sticky;top:0;z-index:1}
-  h1{font-size:16px;margin:0 auto 0 0}
+  h1{font-size:16px;margin:0}
+  .abas{display:flex;gap:4px;background:#111827;padding:3px;border-radius:8px;margin-right:auto}
+  .aba{background:transparent;color:#9ca3af;border:0;border-radius:6px;padding:5px 12px;font:inherit;cursor:pointer}
+  .aba.on{background:#1d4ed8;color:#e5e7eb;font-weight:600}
   select,.cat{background:#374151;color:#e5e7eb;border:0;border-radius:6px;padding:6px 10px;font:inherit;cursor:pointer}
   .cat.on{background:#1d4ed8}
   a{color:#93c5fd;text-decoration:none}
@@ -1824,26 +2314,36 @@ HISTORICO = """<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
   h2{font-size:13px;margin:22px 0 10px;text-transform:uppercase;letter-spacing:.05em;color:#9ca3af}
   h2:first-child{margin-top:0}
   .grade{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(220px,40vw),1fr));gap:10px}
-  figure{margin:0;background:#1f2937;border-radius:8px;overflow:hidden;cursor:zoom-in;position:relative}
-  figure img{display:block;width:100%;aspect-ratio:16/9;object-fit:cover;background:#000}
+  figure{margin:0;background:#1f2937;border-radius:8px;overflow:hidden;cursor:pointer;position:relative}
+  figure img,figure video{display:block;width:100%;aspect-ratio:16/9;object-fit:cover;background:#000}
   figcaption{padding:6px 8px;display:flex;gap:6px;justify-content:space-between;align-items:center;color:#9ca3af}
   .tag{padding:1px 8px;border-radius:99px;font-size:12px;color:#e5e7eb}
   .pessoa{background:#7c2d12}.animal{background:#14532d}.veiculo{background:#1e3a8a}
   .n{position:absolute;top:6px;right:6px;background:rgba(17,24,39,.8);border-radius:99px;padding:1px 8px;font-size:12px}
+  .vbadge{position:absolute;top:6px;left:6px;background:rgba(29,78,216,.9);color:#e5e7eb;border-radius:99px;padding:1px 8px;font-size:12px}
+  .play{position:absolute;left:50%;top:42%;transform:translate(-50%,-50%);width:44px;height:44px;border-radius:50%;
+        background:rgba(17,24,39,.78);color:#fff;display:flex;align-items:center;justify-content:center;
+        font-size:18px;padding-left:3px;box-sizing:border-box;pointer-events:none}
   .rot{font-size:12px}.rot.falso{color:#f87171}.rot.real{color:#4ade80}
   figure.falso img{opacity:.45}
   #vazio{color:#6b7280;text-align:center;padding:40px}
   #mais{display:block;margin:20px auto;background:#374151;color:#e5e7eb;border:0;border-radius:6px;padding:8px 16px;cursor:pointer}
-  #zoom{position:fixed;inset:0;background:rgba(0,0,0,.92);display:flex;flex-direction:column;
-        align-items:center;justify-content:center;gap:8px;z-index:2}
-  #zoom[hidden]{display:none}
-  #zoom img{max-width:96vw;max-height:78vh;border-radius:6px}
-  #zoom .nav{display:flex;flex-wrap:wrap;justify-content:center;gap:10px;align-items:center;padding:0 8px}
-  #zoom button{background:#374151;color:#e5e7eb;border:0;border-radius:6px;padding:8px 14px;font-size:16px;cursor:pointer}
+  #zoom,#vzoom{position:fixed;inset:0;background:rgba(0,0,0,.92);display:flex;flex-direction:column;
+         align-items:center;justify-content:center;gap:8px;z-index:2;padding:10px}
+  #zoom[hidden],#vzoom[hidden]{display:none}
+  #zoom img,#vzoom video{max-width:96vw;max-height:78vh;border-radius:6px;background:#000}
+  #zoom .nav,#vzoom .nav{display:flex;flex-wrap:wrap;justify-content:center;gap:10px;align-items:center;padding:0 8px}
+  #zoom button,#vzoom button{background:#374151;color:#e5e7eb;border:0;border-radius:6px;padding:8px 14px;font-size:15px;cursor:pointer}
   #zoom .rotular button{font-size:14px}
   #zoom #real.on{background:#15803d} #zoom #falso.on{background:#b91c1c}
+  #zoom #vervid{background:#1d4ed8}
+  #verro{color:#fbbf24;font-size:13px;text-align:center}
 </style></head><body>
 <header><h1>🗂 Histórico</h1>
+  <div class="abas">
+    <button class="aba on" data-aba="fotos">📷 Fotos</button>
+    <button class="aba" data-aba="videos">🎬 Vídeos</button>
+  </div>
   <select id="dia" title="dia"></select>
   <button class="cat on" data-c="">Todas</button><button class="cat" data-c="pessoa">Pessoa</button>
   <button class="cat" data-c="animal">Animal</button><button class="cat" data-c="veiculo">Carro</button>
@@ -1852,40 +2352,76 @@ HISTORICO = """<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
 <div id="zoom" hidden><img alt="foto do alerta"><div class="nav">
   <button id="ant" title="foto anterior (←)">◀</button><span id="leg"></span>
   <button id="prox" title="próxima foto (→)">▶</button>
+  <button id="vervid" hidden title="assistir gravação de 10s desta visita">▶ Vídeo 10s</button>
   <a id="abrir" target="_blank">abrir</a><button id="fechar" title="fechar (Esc)">✕</button></div>
   <div class="nav rotular">esta visita foi
   <button id="real" title="alerta certo (C)">✓ alerta certo</button>
   <button id="falso" title="falso alarme (F)">✗ falso alarme</button></div></div>
+<div id="vzoom" hidden><video id="vplayer" controls playsinline></video>
+  <div id="verro" hidden>Este navegador não conseguiu decodificar H.265. Tente Chrome, Edge ou Safari, ou baixe o vídeo.</div>
+  <div class="nav">
+  <button id="vant" title="vídeo anterior (←)">◀</button><span id="vleg"></span>
+  <button id="vprox" title="próximo vídeo (→)">▶</button>
+  <button id="verfoto" hidden>📷 Ver foto</button>
+  <a id="vabrir" target="_blank" download>baixar</a><button id="vfechar" title="fechar (Esc)">✕</button></div></div>
 <script>
-// Um card por visita (as fotos seguidas da mesma pessoa/bicho/carro). O zoom
-// anda foto a foto: dentro da visita em ordem de hora, e depois para a visita
-// anterior. O rótulo (certo/falso) vale para todas as fotos da visita.
+// Fotos: um card por visita (as fotos seguidas da mesma pessoa/bicho/carro).
+// Vídeos: um card por clipe de 10s gravado no alerta, com poster da foto.
 const NOMES={pessoa:'Pessoa',animal:'Animal',veiculo:'Carro'}, LOTE=120;
 const ROT={real:'✓ certo',falso:'✗ falso'};
-let todas=[], vistas=[], cards=[], mostrando=0, cat='', aberta=-1;
-const $=id=>document.getElementById(id), lista=$('lista'), selDia=$('dia');
+let aba=(location.pathname==='/videos'||new URLSearchParams(location.search).get('aba')==='videos')?'videos':'fotos';
+let todas=[], vistas=[], cards=[], todosVids=[], vidsVistos=[], mostrando=0, cat='', aberta=-1, vAberta=-1;
+const $=id=>document.getElementById(id), lista=$('lista'), selDia=$('dia'), vplayer=$('vplayer');
 const fmtDia=d=>new Date(d+'T12:00').toLocaleDateString('pt-BR',{weekday:'long',day:'2-digit',month:'2-digit',year:'numeric'});
+const fmtBytes=b=>!b?'':b>=1048576?(b/1048576).toFixed(1)+' MB':Math.max(1,Math.round(b/1024))+' KB';
 const daVisita=v=>todas.filter(f=>f.visita===v);
-async function carregar(){
-  todas=await (await fetch('/historico.json')).json();
-  const dias={}; todas.forEach(f=>dias[f.dia]=(dias[f.dia]||0)+1);
-  selDia.innerHTML=`<option value="">Todos os dias (${todas.length} fotos)</option>`+
+function atualizaAbas(){
+  document.querySelectorAll('.aba').forEach(b=>b.classList.toggle('on',b.dataset.aba===aba));
+  document.title=aba==='videos'?'Vídeos da Câmera':'Histórico da Câmera';
+  const prev=selDia.value;
+  const fonte=aba==='videos'?todosVids:todas;
+  const rot=aba==='videos'?'vídeos':'fotos';
+  const dias={}; fonte.forEach(x=>dias[x.dia]=(dias[x.dia]||0)+1);
+  selDia.innerHTML=`<option value="">Todos os dias (${fonte.length} ${rot})</option>`+
     Object.keys(dias).sort().reverse().map(d=>`<option value="${d}">${fmtDia(d)} (${dias[d]})</option>`).join('');
+  if(prev && dias[prev]) selDia.value=prev;
+}
+async function carregar(){
+  const [rf, rv]=await Promise.all([fetch('/historico.json'), fetch('/videos.json')]);
+  todas=await rf.json(); todosVids=await rv.json();
+  atualizaAbas();
   filtrar();
   const v=new URLSearchParams(location.search).get('visita');   // link "+N fotos" do painel
-  if(v){ const i=vistas.findIndex(f=>f.visita===v); if(i>=0) abrir(i); }
+  if(v && aba==='fotos'){ const i=vistas.findIndex(f=>f.visita===v); if(i>=0) abrir(i); }
 }
 function filtrar(){
-  vistas=todas.filter(f=>(!selDia.value||f.dia===selDia.value)&&(!cat||f.cat===cat));
-  cards=vistas.map((f,i)=>i).filter(i=>i===0||vistas[i-1].visita!==vistas[i].visita);
-  mostrando=0; lista.innerHTML=''; mais();
+  mostrando=0; lista.innerHTML='';
+  if(aba==='videos'){
+    vidsVistos=todosVids.filter(v=>(!selDia.value||v.dia===selDia.value)&&(!cat||v.cat===cat));
+    maisVideos();
+  }else{
+    vistas=todas.filter(f=>(!selDia.value||f.dia===selDia.value)&&(!cat||f.cat===cat));
+    cards=vistas.map((f,i)=>i).filter(i=>i===0||vistas[i-1].visita!==vistas[i].visita);
+    mais();
+  }
 }
 function card(k){
   const i=cards[k], n=(cards[k+1]??vistas.length)-i, f=vistas[i], ult=vistas[i+n-1], r=f.rotulo;
   const hora=n>1&&ult.hora.slice(0,5)!==f.hora.slice(0,5)?`${f.hora.slice(0,5)}–${ult.hora.slice(0,5)}`:f.hora;
+  const vid=vistas.slice(i,i+n).find(x=>x.video)?.video;
   return `<figure data-i="${i}" data-v="${f.visita}" class="${r||''}"><img src="/fotos/${f.photo}" loading="lazy" alt="">
+    ${vid?'<span class="vbadge">🎬 10s</span>':''}
     ${n>1?`<span class="n">${n} fotos</span>`:''}
     <figcaption><span>${hora}</span><span class="rot ${r||''}">${r?ROT[r]:''}</span><span class="tag ${f.cat}">${NOMES[f.cat]}</span></figcaption></figure>`;
+}
+function cardVideo(k){
+  const v=vidsVistos[k], tam=fmtBytes(v.tamanho);
+  const midia=v.photo
+    ? `<img src="/fotos/${v.photo}" loading="lazy" alt="">`
+    : `<video src="/videos/${v.video}#t=0.5" preload="metadata" muted playsinline></video>`;
+  return `<figure data-vi="${k}">${midia}<span class="play">▶</span>
+    ${tam?`<span class="n">${tam}</span>`:''}
+    <figcaption><span>${v.hora}</span><span class="tag ${v.cat}">${NOMES[v.cat]}</span></figcaption></figure>`;
 }
 function mais(){   // em lotes: com milhares de fotos, a página não monta tudo de uma vez
   $('mais')?.remove();
@@ -1905,18 +2441,58 @@ function mais(){   // em lotes: com milhares de fotos, a página não monta tudo
   if(mostrando<cards.length)
     lista.insertAdjacentHTML('beforeend',`<button id="mais">mostrar mais (${cards.length-mostrando} alertas restantes)</button>`);
 }
+function maisVideos(){
+  $('mais')?.remove();
+  if(!vidsVistos.length){ lista.innerHTML='<p id="vazio">nenhum vídeo gravado ainda</p>'; return; }
+  const fim=Math.min(vidsVistos.length,mostrando+LOTE);
+  for(let k=mostrando;k<fim;k++){
+    const dia=vidsVistos[k].dia;
+    let g=lista.lastElementChild;
+    if(!g||g.dataset.dia!==dia){
+      const nv=vidsVistos.filter(v=>v.dia===dia).length;
+      lista.insertAdjacentHTML('beforeend',`<h2>${fmtDia(dia)} · ${nv} vídeo${nv>1?'s':''}</h2><div class="grade" data-dia="${dia}"></div>`);
+      g=lista.lastElementChild;
+    }
+    g.insertAdjacentHTML('beforeend',cardVideo(k));
+  }
+  mostrando=fim;
+  if(mostrando<vidsVistos.length)
+    lista.insertAdjacentHTML('beforeend',`<button id="mais">mostrar mais (${vidsVistos.length-mostrando} vídeos restantes)</button>`);
+}
 lista.onclick=e=>{
-  if(e.target.id==='mais') return mais();
-  const fig=e.target.closest('figure'); if(fig) abrir(+fig.dataset.i);
+  if(e.target.id==='mais') return aba==='videos'?maisVideos():mais();
+  const fig=e.target.closest('figure'); if(!fig) return;
+  if(fig.dataset.vi!==undefined) abrirVideo(+fig.dataset.vi);
+  else abrir(+fig.dataset.i);
 };
 function abrir(i){
   if(i<0||i>=vistas.length) return;
+  fecharVideo();
   aberta=i; const f=vistas[i], z=$('zoom'), vs=vistas.filter(x=>x.visita===f.visita);
   z.querySelector('img').src='/fotos/'+f.photo; $('abrir').href='/fotos/'+f.photo;
   $('leg').textContent=`${fmtDia(f.dia)} ${f.hora} · ${NOMES[f.cat]}`+
     (vs.length>1?` · foto ${vs.indexOf(f)+1} de ${vs.length} da visita`:'');
   $('real').classList.toggle('on',f.rotulo==='real'); $('falso').classList.toggle('on',f.rotulo==='falso');
+  const vid=f.video||vs.find(x=>x.video)?.video;
+  const bv=$('vervid'); bv.hidden=!vid; bv.dataset.v=vid||'';
   z.hidden=false;
+}
+function abrirVideoObj(v, idx){
+  fechar();
+  vAberta=idx;
+  $('verro').hidden=true;
+  const u='/videos/'+encodeURIComponent(v.video);
+  vplayer.src=u; $('vabrir').href=u; $('vabrir').download=v.video;
+  const tam=fmtBytes(v.tamanho);
+  $('vleg').textContent=`${fmtDia(v.dia)} ${v.hora} · ${NOMES[v.cat]}`+(tam?` · ${tam}`:'');
+  $('vant').hidden=idx<0; $('vprox').hidden=idx<0;
+  const bf=$('verfoto'); bf.hidden=!v.photo; bf.dataset.visita=v.visita||'';
+  $('vzoom').hidden=false;
+  vplayer.play().catch(()=>{});
+}
+function abrirVideo(i){
+  if(i<0||i>=vidsVistos.length) return;
+  abrirVideoObj(vidsVistos[i], i);
 }
 async function rotular(r){
   if(aberta<0) return;
@@ -1931,15 +2507,43 @@ async function rotular(r){
   abrir(aberta);
 }
 const fechar=()=>{ $('zoom').hidden=true; aberta=-1; };
+const fecharVideo=()=>{ vplayer.pause(); vplayer.removeAttribute('src'); vplayer.load(); $('vzoom').hidden=true; vAberta=-1; };
+vplayer.onerror=()=>{ if(vplayer.getAttribute('src')) $('verro').hidden=false; };
 $('ant').onclick=()=>abrir(aberta-1); $('prox').onclick=()=>abrir(aberta+1); $('fechar').onclick=fechar;
+$('vant').onclick=()=>abrirVideo(vAberta-1); $('vprox').onclick=()=>abrirVideo(vAberta+1); $('vfechar').onclick=fecharVideo;
 $('real').onclick=()=>rotular('real'); $('falso').onclick=()=>rotular('falso');
+$('vervid').onclick=()=>{
+  const nome=$('vervid').dataset.v; if(!nome) return;
+  const idx=todosVids.findIndex(x=>x.video===nome);
+  if(idx>=0){ abrirVideoObj(todosVids[idx], -1); }
+  else if(aberta>=0){ const f=vistas[aberta]; abrirVideoObj({video:nome,dia:f.dia,hora:f.hora,cat:f.cat,visita:f.visita,photo:f.photo,tamanho:0}, -1); }
+};
+$('verfoto').onclick=()=>{
+  const vis=$('verfoto').dataset.visita; if(!vis) return;
+  fecharVideo(); aba='fotos'; history.replaceState(null,'','/historico'); atualizaAbas(); filtrar();
+  const i=vistas.findIndex(f=>f.visita===vis); if(i>=0) abrir(i);
+};
 $('zoom').onclick=e=>{ if(e.target.id==='zoom') fechar(); };
-document.onkeydown=e=>{ if(aberta<0) return;
+$('vzoom').onclick=e=>{ if(e.target.id==='vzoom') fecharVideo(); };
+document.onkeydown=e=>{
+  if(!$('vzoom').hidden){
+    if(e.key==='Escape') fecharVideo();
+    else if(e.key==='ArrowLeft'&&vAberta>=0) abrirVideo(vAberta-1);
+    else if(e.key==='ArrowRight'&&vAberta>=0) abrirVideo(vAberta+1);
+    return;
+  }
+  if(aberta<0) return;
   if(e.key==='Escape') fechar(); else if(e.key==='ArrowLeft') abrir(aberta-1); else if(e.key==='ArrowRight') abrir(aberta+1);
-  else if(e.key==='c') rotular('real'); else if(e.key==='f') rotular('falso'); };
+  else if(e.key==='c') rotular('real'); else if(e.key==='f') rotular('falso');
+};
 selDia.onchange=filtrar;
 document.querySelectorAll('.cat').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('.cat').forEach(x=>x.classList.toggle('on',x===b)); cat=b.dataset.c; filtrar(); });
+document.querySelectorAll('.aba').forEach(b=>b.onclick=()=>{
+  if(aba===b.dataset.aba) return;
+  aba=b.dataset.aba; history.replaceState(null,'',aba==='videos'?'/videos':'/historico');
+  atualizaAbas(); filtrar();
+});
 carregar();
 </script></body></html>"""
 
@@ -2100,9 +2704,33 @@ def _selfcheck():
             ("POST", {"Origin": "https://mal.example"}, "/modo", True),  # sem Sec-Fetch-*
             ("POST", {"Origin": "http://localhost"}, "/modo", False),
             ("GET", {"Sec-Fetch-Site": "cross-site"}, "/test", True),
-            ("GET", {"Sec-Fetch-Site": "cross-site"}, "/fotos/a.jpg", False)):
+            ("GET", {"Sec-Fetch-Site": "cross-site"}, "/fotos/a.jpg", False),
+            ("GET", {"Sec-Fetch-Site": "cross-site"}, "/videos/a.mp4", False)):
         with app.test_request_context(caminho, method=metodo, headers=cab):
             assert outro_site() is recusa, (metodo, cab, caminho)
+    # R2: assinatura presign, parser de ListObjectsV2 e pareamento foto/vídeo
+    u = r2_presign("fotos/20261202_120000_pessoa.jpg", expires=300,
+                   now=datetime.datetime(2026, 12, 2, 12, 0, 0, tzinfo=datetime.timezone.utc),
+                   bucket="cam", host="acc.r2.cloudflarestorage.com",
+                   access_key="AK", secret_key="SK")
+    assert u.startswith("https://acc.r2.cloudflarestorage.com/cam/fotos/20261202_120000_pessoa.jpg?")
+    assert "X-Amz-Expires=300" in u and "X-Amz-Signature=" in u
+    xml_demo = (b'<?xml version="1.0" encoding="UTF-8"?>'
+                b'<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                b'<IsTruncated>true</IsTruncated><NextContinuationToken>tok1</NextContinuationToken>'
+                b'<Contents><Key>fotos/20261202_120000_pessoa.jpg</Key><Size>42000</Size></Contents>'
+                b'</ListBucketResult>')
+    itens_xml, nxt = _r2_parse_list(xml_demo)
+    assert itens_xml == [("fotos/20261202_120000_pessoa.jpg", 42000)] and nxt == "tok1"
+    h_demo = historico(
+        fotos_nomes=["20261202_120000_pessoa.jpg", "20261202_120025_pessoa.jpg"],
+        videos_map={"20261202_120000_pessoa.mp4": 150000})
+    assert len(h_demo) == 2 and all(x["video"] == "20261202_120000_pessoa.mp4" for x in h_demo)
+    v_demo = videos_lista(
+        fotos_nomes=["20261202_120000_pessoa.jpg"],
+        videos_map={"20261202_120000_pessoa.mp4": 150000, "20261202_120500_veiculo.mp4": 90000})
+    assert [v["video"] for v in v_demo] == ["20261202_120500_veiculo.mp4", "20261202_120000_pessoa.mp4"]
+    assert v_demo[0]["photo"] is None and v_demo[1]["photo"] == "20261202_120000_pessoa.jpg"
 
 
 def start_capture_worker():
@@ -2111,10 +2739,13 @@ def start_capture_worker():
         threading.Thread(target=capture_loop, name="camera-capture", daemon=True).start()
         threading.Thread(target=detect_loop, name="camera-detect", daemon=True).start()
         threading.Thread(target=saude_loop, name="camera-saude", daemon=True).start()
+        if R2_ENABLED:
+            threading.Thread(target=r2_sync_loop, name="camera-r2", daemon=True).start()
 
 
 if __name__ == "__main__":
     _selfcheck()
     os.makedirs(FOTOS_DIR, exist_ok=True)
+    os.makedirs(VIDEOS_DIR, exist_ok=True)
     start_capture_worker()
     app.run(host="0.0.0.0", port=HTTP_PORT, threaded=True)
