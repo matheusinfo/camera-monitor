@@ -383,13 +383,13 @@ de escrita no topico em `NTFY_TOKEN`. O servidor precisa aceitar anexos
 
 No cabecalho do painel:
 
-- **Push sempre**: o normal.
-- **Em casa: sem push**: as fotos e o historico continuam; o celular fica quieto.
-- **Em casa no horario**: sem push so entre os dois horarios (pode virar a
+- **Push ativo**: o normal.
+- **Em casa (sem push)**: as fotos e o historico continuam; o celular fica quieto.
+- **Horario silencioso**: sem push so entre os dois horarios (pode virar a
   meia-noite, ex.: 22:00 as 07:00). Fora dele, push normal.
 
 Os avisos de saude do video ("Camera sem imagem", "Video instavel") vao sempre.
-A visita que chegou em casa aparece com 🏠 no painel. O modo fica em
+A visita que chegou em casa aparece marcada com o icone de casa no painel. O modo fica em
 `fotos/.modo.json` e sobrevive a reiniciar.
 
 ### Heartbeat: aviso quando o aparelho cai
@@ -417,8 +417,9 @@ A interface possui quatro direcoes:
 Um clique anda um passo; segurando a seta a camera continua andando (~1 passo a
 cada 0,75 s).
 
-**Posicoes salvas:** `＋ posicao` grava a posicao atual com um nome; o botao 📍
-volta a ela e o `×` apaga. A camera nao informa a propria posicao, entao o
+**Posicoes salvas:** `+ Salvar posicao` abre um campo inline para gravar a posicao
+atual com um nome; clicar no nome da posicao volta a ela e o `×` pede confirmacao
+inline antes de apagar. A camera nao informa a propria posicao, entao o
 painel conta os passos e, ao chegar, corrige o resto comparando o video com uma
 miniatura gravada junto (fica em `fotos/.presets/`). Se a cena mudar muito (noite
 x dia), a correcao pela imagem e pulada e vale so a contagem.

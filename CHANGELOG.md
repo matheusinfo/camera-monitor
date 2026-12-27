@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Interface web redesenhada com visual NVR escuro de alto contraste (painel ao vivo, `/historico` e `/videos` com navegacao unificada, icones SVG e numerais tabulares):
+  - Barra de telemetria real no `/status` e no painel (`AO VIVO` / `SEM SINAL` / `RECONECTANDO`, indicador `REC 10s`, resolucao, FPS real medido na captura, detector ativo, badge `R2` e relogio/uptime do aparelho).
+  - Novos controles reais no painel ao vivo: **modo foco** (oculta a coluna lateral, tecla `F`), **tela cheia**, **captura de snapshot** em PNG no navegador (tecla `S`), atalho de audio (`M`), modal rapido de foto no proprio painel e cadastro/exclusao inline de posicoes PTZ (sem `prompt`/`confirm`).
+  - Sobreposicao de caixas do modo **HD (HLS)** agora compensa `object-fit: contain` em qualquer proporcao de janela, PiP ou tela cheia.
+  - `/historico` ganha filtro de revisao (`Todos` / `Sem rotulo` / `Certos` / `Falsos`), resumo numerico e faixa de miniaturas da visita dentro do zoom.
+  - Responsividade ajustada de `360px` (mobile) ate monitores widescreen e tela da Echo Show 5 (`960x480`).
 - `NTFY_TOKEN`: token de acesso para ntfy proprio com login (`Authorization: Bearer`). Vazio segue como antes, sem login.
 - Corrigido: o FFmpeg era derrubado pelo watchdog a cada 35 min 47 s, quando a camera pula o relogio dos quadros (2^31 us). O `fps=8` despejava ~600 quadros repetidos por segundo (~20 s de CPU e o video parado a cada vez). Agora o FFmpeg usa a hora de chegada (`-use_wallclock_as_timestamps`): sem quadro B no stream, a ordem e a mesma, e o video atravessa o salto a 8 quadros/s.
 - Menos CPU sem ninguem assistindo: o quadro do FFmpeg fica em I420 cru e so vira BGR quando alguem usa (o YOLOX, o MJPEG do painel, o PTZ). O filtro de movimento sai do Y, igual ao cinza do BGR em ate 1-2 niveis contra o limiar de 20: em 10 min de video da Echo, as mesmas analises nos mesmos quadros. Na Echo, no mesmo trecho de video: 4,8 -> 1,9 ms por quadro sem ninguem assistindo (3,9% -> 1,5% de um nucleo a 8 fps); com o painel aberto, 12,0 -> 11,4 ms.
